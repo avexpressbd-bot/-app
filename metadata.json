@@ -1,0 +1,10 @@
+{
+  "name": "মোল্লা ভ্যারাইটিজ ষ্টোর — বাকি ও জমার খাতা",
+  "description": "মোল্লা ভ্যারাইটিজ ষ্টোরের চা ও দোকানের বাকি-জমার হিসাব রাখার জন্য মোবাইল-ফ্রেন্ডলি বাংলা ওয়েব অ্যাপ, বাংলা ভয়েস টাইপিং ও Google Sheets ব্যাকএন্ড সুবিধাসহ।",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
