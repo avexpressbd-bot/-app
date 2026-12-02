@@ -104,6 +104,7 @@ export function TransactionModal({
       if (editingTransaction && onUpdateTransaction) {
         await onUpdateTransaction({
           entryId: editingTransaction.entryId,
+          customerDocId: selectedCustomer.docId || editingTransaction.customerDocId,
           customerId: selectedCustomer.customerId,
           customerName: selectedCustomer.name,
           type,
@@ -114,6 +115,7 @@ export function TransactionModal({
       } else {
         await onSaveTransaction({
           entryId: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          customerDocId: selectedCustomer.docId,
           customerId: selectedCustomer.customerId,
           customerName: selectedCustomer.name,
           type,

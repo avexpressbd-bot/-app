@@ -1,0 +1,168 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedOwner(shopUid) {
+      return isVerifiedUser() && isValidId(shopUid) && request.auth.uid == shopUid;
+    }
+
+    // Validation Blueprint: Customer (synced with firebase-blueprint.json)
+    function isValidCustomer(data, shopUid, docId) {
+      return data.keys().hasAll([
+          'docId', 'ownerUid', 'customerId', 'name', 'phone', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docId', 'ownerUid', 'customerId', 'name', 'phone', 'createdAt', 'updatedAt'
+        ])
+        && data.docId is string
+        && isValidId(data.docId)
+        && data.docId == docId
+        && data.ownerUid is string
+        && data.ownerUid == shopUid
+        && data.ownerUid == request.auth.uid
+        && data.customerId is string
+        && data.customerId.size() >= 1
+        && data.customerId.size() <= 120
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.phone is string
+        && data.phone.size() <= 30
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Transaction (synced with firebase-blueprint.json)
+    function isValidTransaction(data, shopUid, entryId) {
+      return data.keys().hasAll([
+          'entryId', 'ownerUid', 'customerDocId', 'customerId', 'customerName',
+          'type', 'amount', 'note', 'date', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entryId', 'ownerUid', 'customerDocId', 'customerId', 'customerName',
+          'type', 'amount', 'note', 'date', 'createdAt', 'updatedAt'
+        ])
+        && data.entryId is string
+        && isValidId(data.entryId)
+        && data.entryId == entryId
+        && data.ownerUid is string
+        && data.ownerUid == shopUid
+        && data.ownerUid == request.auth.uid
+        && data.customerDocId is string
+        && isValidId(data.customerDocId)
+        && data.customerId is string
+        && data.customerId.size() >= 1
+        && data.customerId.size() <= 120
+        && data.customerName is string
+        && data.customerName.size() >= 1
+        && data.customerName.size() <= 120
+        && data.type is string
+        && (data.type == 'DUE' || data.type == 'PAID')
+        && (data.amount is int || data.amount is float)
+        && data.amount > 0
+        && data.note is string
+        && data.note.size() <= 300
+        && data.date is string
+        && data.date.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /shops/{shopUid}/customers/{docId} {
+      allow get: if isVerifiedOwner(shopUid)
+        && isValidId(docId)
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isVerifiedOwner(shopUid)
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedOwner(shopUid)
+        && isValidId(docId)
+        && isValidCustomer(incoming(), shopUid, docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(shopUid)
+        && isValidId(docId)
+        && isValidCustomer(incoming(), shopUid, docId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().docId == existing().docId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerId', 'name', 'phone', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(shopUid)
+        && isValidId(docId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /shops/{shopUid}/transactions/{entryId} {
+      allow get: if isVerifiedOwner(shopUid)
+        && isValidId(entryId)
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isVerifiedOwner(shopUid)
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedOwner(shopUid)
+        && isValidId(entryId)
+        && isValidTransaction(incoming(), shopUid, entryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          exists(/databases/$(database)/documents/shops/$(shopUid)/customers/$(incoming().customerDocId))
+          || existsAfter(/databases/$(database)/documents/shops/$(shopUid)/customers/$(incoming().customerDocId))
+        );
+
+      allow update: if isVerifiedOwner(shopUid)
+        && isValidId(entryId)
+        && isValidTransaction(incoming(), shopUid, entryId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().entryId == existing().entryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerDocId', 'customerId', 'customerName', 'type', 'amount', 'note', 'date', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerId', 'customerName', 'updatedAt'
+          ])
+        )
+        && exists(/databases/$(database)/documents/shops/$(shopUid)/customers/$(incoming().customerDocId));
+
+      allow delete: if isVerifiedOwner(shopUid)
+        && isValidId(entryId)
+        && existing().ownerUid == request.auth.uid;
+    }
+  }
+}

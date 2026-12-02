@@ -5,6 +5,21 @@ interface ErrorBoundaryState {
   message: string;
 }
 
+function formatErrorMessage(rawMessage: string): string {
+  try {
+    const parsed = JSON.parse(rawMessage) as { error?: string; operationType?: string };
+    if (parsed && parsed.error) {
+      if (parsed.error.includes('Missing or insufficient permissions')) {
+        return 'Firebase ডেটাবেস অনুমতি পাওয়া যায়নি। অনুগ্রহ করে ভেরিফাইড Google অ্যাকাউন্ট দিয়ে লগইন করে আবার চেষ্টা করুন।';
+      }
+      return `ডেটাবেস ত্রুটি: ${parsed.error}`;
+    }
+  } catch {
+    // Not a JSON FirestoreErrorInfo string
+  }
+  return rawMessage || 'অ্যাপ চালু করতে একটি অপ্রত্যাশিত সমস্যা হয়েছে।';
+}
+
 export class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
   ErrorBoundaryState
@@ -17,7 +32,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error?.message || 'অ্যাপ চালু করতে একটি অপ্রত্যাশিত সমস্যা হয়েছে।',
+      message: formatErrorMessage(error?.message || ''),
     };
   }
 

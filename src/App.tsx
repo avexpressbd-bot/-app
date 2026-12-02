@@ -1,40 +1,54 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   ChevronRight,
+  CloudUpload,
   LayoutDashboard,
   ListOrdered,
+  LogIn,
   Pencil,
   Plus,
-  RefreshCw,
   Search,
   Settings,
   UserPlus,
   Users,
 } from 'lucide-react';
 import {
+  auth,
+  firebaseProjectId,
+  firestoreDatabaseId,
+  googleProvider,
+} from './firebase';
+import {
   ActiveTab,
   Customer,
   CustomerFilter,
   CustomerSummary,
-  StoreSettings,
   ToastMessage,
   Transaction,
   TransactionType,
 } from './types';
 import {
   clearAllLocalData,
-  fetchFromGoogleSheet,
   loadLocalCustomers,
   loadLocalTransactions,
-  loadSettings,
-  postToGoogleSheet,
   resetDemoLocalData,
   saveLocalCustomers,
   saveLocalTransactions,
-  saveSettings,
 } from './services/storageService';
+import {
+  addCustomerToFirestore,
+  addTransactionToFirestore,
+  deleteCustomerFromFirestore,
+  deleteTransactionFromFirestore,
+  subscribeToCustomers,
+  subscribeToTransactions,
+  syncLocalDataToFirestore,
+  updateCustomerInFirestore,
+  updateTransactionInFirestore,
+} from './services/firebaseLedgerService';
 import { formatTaka, toBengaliNumber } from './utils/formatters';
 import { useBengaliVoice } from './hooks/useBengaliVoice';
 import { VoiceInputButton } from './components/VoiceInputButton';
@@ -43,12 +57,21 @@ import { CustomerModal } from './components/CustomerModal';
 import { TransactionModal } from './components/TransactionModal';
 import { CustomerLedgerView } from './components/CustomerLedgerView';
 import { AllTransactionsView } from './components/AllTransactionsView';
-import { SettingsSheetsView } from './components/SettingsSheetsView';
+import { SettingsFirebaseView } from './components/SettingsFirebaseView';
 
 export default function App() {
-  const [customers, setCustomers] = useState<Customer[]>(() => loadLocalCustomers());
-  const [transactions, setTransactions] = useState<Transaction[]>(() => loadLocalTransactions());
-  const [settings, setSettings] = useState<StoreSettings>(() => loadSettings());
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const [localCustomers, setLocalCustomers] = useState<Customer[]>(() => loadLocalCustomers());
+  const [localTransactions, setLocalTransactions] = useState<Transaction[]>(() =>
+    loadLocalTransactions()
+  );
+  const [cloudCustomers, setCloudCustomers] = useState<Customer[]>([]);
+  const [cloudTransactions, setCloudTransactions] = useState<Transaction[]>([]);
+  const [firestoreError, setFirestoreError] = useState<Error | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [searchQuery, setSearchQuery] = useState('');
@@ -68,11 +91,19 @@ export default function App() {
     editingTransaction?: Transaction | null;
   }>({ isOpen: false, type: 'DUE', editingTransaction: null });
 
-  const [isSyncing, setIsSyncing] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const { isSupported, listeningField, voiceNotice, startListening, clearNotice } =
     useBengaliVoice();
+
+  // Propagate fatal Firestore permission errors to ErrorBoundary
+  if (firestoreError) {
+    throw firestoreError;
+  }
+
+  const isCloudActive = Boolean(authReady && user && user.emailVerified);
+  const customers = isCloudActive ? cloudCustomers : localCustomers;
+  const transactions = isCloudActive ? cloudTransactions : localTransactions;
 
   const showToast = useCallback((text: string, variant: ToastMessage['variant'] = 'success') => {
     const id = String(Date.now());
@@ -81,42 +112,135 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 4000);
+    const timer = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(timer);
   }, [toast]);
 
-  // Initial sync if Web App URL is configured
-  useEffect(() => {
-    if (!settings.webAppUrl) return;
-    let cancelled = false;
-    (async () => {
-      setIsSyncing(true);
-      try {
-        const data = await fetchFromGoogleSheet(settings.webAppUrl);
-        if (cancelled) return;
-        setCustomers(data.customers);
-        setTransactions(data.transactions);
-        saveLocalCustomers(data.customers);
-        saveLocalTransactions(data.transactions);
-        const nowStr = new Date().toLocaleTimeString('bn-BD', {
-          hour: '2-digit',
-          minute: '2-digit',
-        });
-        const nextSettings = { ...settings, lastSyncedAt: nowStr };
-        setSettings(nextSettings);
-        saveSettings(nextSettings);
-      } catch {
-        // Keep localStorage fallback silently on initial load, user can inspect/sync manually
-      } finally {
-        if (!cancelled) setIsSyncing(false);
+  const handleBackendError = useCallback(
+    (err: unknown, fallbackMessage: string) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Free daily read units per project')) {
+        const upgradeUrl = `https://console.firebase.google.com/project/${firebaseProjectId}/firestore/databases/${firestoreDatabaseId}/data?openUpgradeDialog=true`;
+        showToast(
+          `Firestore ফ্রি দৈনিক লিমিট শেষ হয়েছে। পরবর্তী দিন রিসেট হবে অথবা আপগ্রেড করুন: ${upgradeUrl}`,
+          'error'
+        );
+        return;
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // Run only on mount when webAppUrl exists
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      if (msg.includes('Quota exceeded')) {
+        showToast('Firebase Firestore কোটা শেষ হয়েছে। আগামীকাল আবার রিসেট হবে।', 'error');
+        return;
+      }
+      if (msg.includes('Missing or insufficient permissions')) {
+        setFirestoreError(err instanceof Error ? err : new Error(msg));
+        return;
+      }
+      showToast(fallbackMessage, 'error');
+    },
+    [showToast]
+  );
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthReady(true);
+      if (!currentUser) {
+        setCloudCustomers([]);
+        setCloudTransactions([]);
+      }
+    });
+    return () => unsubscribe();
   }, []);
+
+  // Firestore real-time listeners (only when auth is ready and user is authenticated)
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) return;
+
+    const unsubCustomers = subscribeToCustomers(
+      user.uid,
+      (items) => {
+        setCloudCustomers(items);
+        setSelectedCustomerId((prev) => {
+          if (prev && items.some((c) => c.customerId === prev)) return prev;
+          return items[0]?.customerId || null;
+        });
+      },
+      (err) => handleBackendError(err, 'Firebase থেকে কাস্টমার লোড করতে সমস্যা হয়েছে।')
+    );
+
+    const unsubTransactions = subscribeToTransactions(
+      user.uid,
+      (items) => {
+        setCloudTransactions(items);
+      },
+      (err) => handleBackendError(err, 'Firebase থেকে লেনদেন লোড করতে সমস্যা হয়েছে।')
+    );
+
+    return () => {
+      unsubCustomers();
+      unsubTransactions();
+    };
+  }, [authReady, user, handleBackendError]);
+
+  const handleGoogleLogin = async () => {
+    setIsLoggingIn(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      if (!result.user.emailVerified) {
+        showToast('লগইন সফল হলেও আপনার ইমেইল ভেরিফাইড নয়।', 'info');
+      } else {
+        showToast(`${result.user.displayName || result.user.email}-এর সাথে Firebase সংযুক্ত হয়েছে!`, 'success');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user') {
+        showToast('লগইন উইন্ডো বন্ধ করা হয়েছে।', 'info');
+      } else if (code === 'auth/popup-blocked') {
+        showToast('ব্রাউজার পপ-আপ ব্লক করেছে। অনুগ্রহ করে পপ-আপ অনুমতি দিন।', 'error');
+      } else {
+        showToast('Google লগইন করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।', 'error');
+      }
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+      setSelectedCustomerId(localCustomers[0]?.customerId || null);
+      showToast('লগআউট সম্পন্ন হয়েছে। এখন লোকাল মোডে চলছে।', 'info');
+    } catch {
+      showToast('লগআউট করতে সমস্যা হয়েছে।', 'error');
+    }
+  };
+
+  const handleSyncLocalToFirebase = async () => {
+    if (!user || !user.emailVerified) return;
+    setIsSyncing(true);
+    try {
+      const res = await syncLocalDataToFirestore(
+        user.uid,
+        localCustomers,
+        localTransactions,
+        cloudCustomers,
+        cloudTransactions
+      );
+      if (res.addedCustomers === 0 && res.addedTransactions === 0) {
+        showToast('লোকাল ডেটা ইতিমধ্যেই Firebase-এ রয়েছে।', 'info');
+      } else {
+        showToast(
+          `${toBengaliNumber(res.addedCustomers)} জন কাস্টমার ও ${toBengaliNumber(res.addedTransactions)}টি লেনদেন Firebase-এ আপলোড হয়েছে।`,
+          'success'
+        );
+      }
+    } catch (err) {
+      handleBackendError(err, 'লোকাল ডেটা Firebase-এ পাঠাতে সমস্যা হয়েছে।');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   // Compute per-customer summaries and store totals
   const customerSummaries = useMemo<CustomerSummary[]>(() => {
@@ -208,37 +332,61 @@ export default function App() {
     return [...transactions].reverse();
   }, [transactions]);
 
-  // Handlers
+  // CRUD Handlers
   const handleSaveCustomer = async (newCustomer: Customer) => {
-    const updated = [newCustomer, ...customers];
-    setCustomers(updated);
-    saveLocalCustomers(updated);
-    setSelectedCustomerId(newCustomer.customerId);
-    setActiveTab('dashboard');
-
-    if (settings.webAppUrl) {
+    if (isCloudActive && user) {
       try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'addCustomer',
-          customer: newCustomer,
-        });
-        showToast(`${newCustomer.name} কাস্টমার Google Sheets-এ সেভ হয়েছে।`, 'success');
-      } catch {
-        showToast(
-          `${newCustomer.name} লোকাল স্টোরেজে সেভ হয়েছে (Google Sheets-এ সিঙ্ক হয়নি)।`,
-          'info'
-        );
+        const saved = await addCustomerToFirestore(user.uid, newCustomer);
+        setSelectedCustomerId(saved.customerId);
+        setActiveTab('dashboard');
+        showToast(`${saved.name} কাস্টমার Firebase-এ সেভ হয়েছে।`, 'success');
+      } catch (err) {
+        handleBackendError(err, 'Firebase-এ কাস্টমার সেভ করতে সমস্যা হয়েছে।');
+        throw err;
       }
-    } else {
-      showToast(`${newCustomer.name} সফলভাবে যুক্ত হয়েছে।`, 'success');
+      return;
     }
+
+    const withDocId: Customer = {
+      ...newCustomer,
+      docId: newCustomer.docId || `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    };
+    const updated = [withDocId, ...localCustomers];
+    setLocalCustomers(updated);
+    saveLocalCustomers(updated);
+    setSelectedCustomerId(withDocId.customerId);
+    setActiveTab('dashboard');
+    showToast(`${withDocId.name} সফলভাবে লোকাল স্টোরেজে যুক্ত হয়েছে।`, 'success');
   };
 
   const handleUpdateCustomer = async (oldCustomerId: string, updatedCustomer: Customer) => {
-    const updatedCustomers = customers.map((c) =>
+    if (isCloudActive && user) {
+      const existingDoc = cloudCustomers.find((c) => c.customerId === oldCustomerId);
+      const docId = updatedCustomer.docId || existingDoc?.docId;
+      if (!docId) {
+        showToast('কাস্টমার ডকুমেন্ট আইডি পাওয়া যায়নি।', 'error');
+        return;
+      }
+      const relatedTxIds = cloudTransactions
+        .filter((t) => t.customerId === oldCustomerId || t.customerDocId === docId)
+        .map((t) => t.entryId);
+      try {
+        await updateCustomerInFirestore(user.uid, docId, updatedCustomer, relatedTxIds);
+        if (selectedCustomerId === oldCustomerId) {
+          setSelectedCustomerId(updatedCustomer.customerId);
+        }
+        showToast(`${updatedCustomer.name}-এর তথ্য Firebase-এ আপডেট হয়েছে।`, 'success');
+      } catch (err) {
+        handleBackendError(err, 'Firebase-এ কাস্টমার আপডেট করতে সমস্যা হয়েছে।');
+        throw err;
+      }
+      return;
+    }
+
+    const updatedCustomers = localCustomers.map((c) =>
       c.customerId === oldCustomerId ? updatedCustomer : c
     );
-    const updatedTransactions = transactions.map((t) =>
+    const updatedTransactions = localTransactions.map((t) =>
       t.customerId === oldCustomerId
         ? {
             ...t,
@@ -248,236 +396,131 @@ export default function App() {
         : t
     );
 
-    setCustomers(updatedCustomers);
-    setTransactions(updatedTransactions);
+    setLocalCustomers(updatedCustomers);
+    setLocalTransactions(updatedTransactions);
     saveLocalCustomers(updatedCustomers);
     saveLocalTransactions(updatedTransactions);
     if (selectedCustomerId === oldCustomerId) {
       setSelectedCustomerId(updatedCustomer.customerId);
     }
-
-    if (settings.webAppUrl) {
-      try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'updateCustomer',
-          oldCustomerId,
-          customer: updatedCustomer,
-        });
-        showToast(`${updatedCustomer.name}-এর তথ্য Google Sheets-এ আপডেট হয়েছে।`, 'success');
-      } catch {
-        showToast(
-          `${updatedCustomer.name}-এর তথ্য লোকাল স্টোরেজে আপডেট হয়েছে (Google Sheets-এ সিঙ্ক হয়নি)।`,
-          'info'
-        );
-      }
-    } else {
-      showToast(`${updatedCustomer.name}-এর তথ্য সফলভাবে আপডেট হয়েছে।`, 'success');
-    }
+    showToast(`${updatedCustomer.name}-এর তথ্য সফলভাবে আপডেট হয়েছে।`, 'success');
   };
 
   const handleSaveTransaction = async (newTx: Transaction) => {
-    const updated = [...transactions, newTx];
-    setTransactions(updated);
-    saveLocalTransactions(updated);
-
     const typeLabel = newTx.type === 'DUE' ? 'বাকি' : 'জমা';
-    if (settings.webAppUrl) {
+
+    if (isCloudActive && user) {
+      const parentCustomer = cloudCustomers.find((c) => c.customerId === newTx.customerId);
+      const customerDocId = newTx.customerDocId || parentCustomer?.docId;
+      if (!customerDocId) {
+        showToast('কাস্টমার খুঁজে পাওয়া যায়নি।', 'error');
+        return;
+      }
       try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'addTransaction',
-          transaction: newTx,
-        });
+        await addTransactionToFirestore(user.uid, newTx, customerDocId);
         showToast(
-          `${newTx.customerName}-এর ${formatTaka(newTx.amount)} ${typeLabel} Google Sheets-এ সেভ হয়েছে।`,
+          `${newTx.customerName}-এর ${formatTaka(newTx.amount)} ${typeLabel} Firebase-এ সেভ হয়েছে।`,
           'success'
         );
-      } catch {
-        showToast(
-          `${formatTaka(newTx.amount)} ${typeLabel} লোকাল স্টোরেজে সেভ হয়েছে (পরে শিটে পাঠাতে পারবেন)।`,
-          'info'
-        );
+      } catch (err) {
+        handleBackendError(err, 'Firebase-এ লেনদেন সেভ করতে সমস্যা হয়েছে।');
+        throw err;
       }
-    } else {
-      showToast(
-        `${newTx.customerName}-এর ${formatTaka(newTx.amount)} ${typeLabel} সেভ হয়েছে।`,
-        'success'
-      );
+      return;
     }
+
+    const updated = [...localTransactions, newTx];
+    setLocalTransactions(updated);
+    saveLocalTransactions(updated);
+    showToast(
+      `${newTx.customerName}-এর ${formatTaka(newTx.amount)} ${typeLabel} সেভ হয়েছে।`,
+      'success'
+    );
   };
 
   const handleUpdateTransaction = async (updatedTx: Transaction) => {
-    const updated = transactions.map((t) =>
+    if (isCloudActive && user) {
+      const parentCustomer = cloudCustomers.find((c) => c.customerId === updatedTx.customerId);
+      const customerDocId = updatedTx.customerDocId || parentCustomer?.docId;
+      if (!customerDocId) {
+        showToast('কাস্টমার খুঁজে পাওয়া যায়নি।', 'error');
+        return;
+      }
+      try {
+        await updateTransactionInFirestore(user.uid, updatedTx, customerDocId);
+        showToast('লেনদেনটি Firebase-এ আপডেট হয়েছে।', 'success');
+      } catch (err) {
+        handleBackendError(err, 'Firebase-এ লেনদেন আপডেট করতে সমস্যা হয়েছে।');
+        throw err;
+      }
+      return;
+    }
+
+    const updated = localTransactions.map((t) =>
       t.entryId === updatedTx.entryId ? updatedTx : t
     );
-    setTransactions(updated);
+    setLocalTransactions(updated);
     saveLocalTransactions(updated);
-
-    if (settings.webAppUrl) {
-      try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'updateTransaction',
-          transaction: updatedTx,
-        });
-        showToast('লেনদেনটি Google Sheets-এ আপডেট হয়েছে।', 'success');
-      } catch {
-        showToast('লেনদেনটি লোকাল স্টোরেজে আপডেট হয়েছে (Google Sheets-এ সিঙ্ক হয়নি)।', 'info');
-      }
-    } else {
-      showToast('লেনদেনটি সফলভাবে আপডেট হয়েছে।', 'success');
-    }
+    showToast('লেনদেনটি সফলভাবে আপডেট হয়েছে।', 'success');
   };
 
   const handleDeleteTransaction = async (entryId: string) => {
-    const updated = transactions.filter((t) => t.entryId !== entryId);
-    setTransactions(updated);
-    saveLocalTransactions(updated);
-
-    if (settings.webAppUrl) {
+    if (isCloudActive && user) {
       try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'deleteTransaction',
-          entryId,
-        });
-        showToast('লেনদেনটি Google Sheets থেকে মুছে ফেলা হয়েছে।', 'success');
-      } catch {
-        showToast('লোকাল তালিকা থেকে মুছে ফেলা হয়েছে।', 'info');
+        await deleteTransactionFromFirestore(user.uid, entryId);
+        showToast('লেনদেনটি Firebase থেকে মুছে ফেলা হয়েছে।', 'success');
+      } catch (err) {
+        handleBackendError(err, 'Firebase থেকে লেনদেন মুছতে সমস্যা হয়েছে।');
       }
-    } else {
-      showToast('লেনদেনটি মুছে ফেলা হয়েছে।', 'success');
+      return;
     }
+
+    const updated = localTransactions.filter((t) => t.entryId !== entryId);
+    setLocalTransactions(updated);
+    saveLocalTransactions(updated);
+    showToast('লেনদেনটি মুছে ফেলা হয়েছে।', 'success');
   };
 
   const handleDeleteCustomer = async (customerId: string) => {
-    const updatedCustomers = customers.filter((c) => c.customerId !== customerId);
-    const updatedTx = transactions.filter((t) => t.customerId !== customerId);
-    setCustomers(updatedCustomers);
-    setTransactions(updatedTx);
+    if (isCloudActive && user) {
+      const target = cloudCustomers.find((c) => c.customerId === customerId);
+      if (!target?.docId) return;
+      const relatedTxIds = cloudTransactions
+        .filter((t) => t.customerId === customerId || t.customerDocId === target.docId)
+        .map((t) => t.entryId);
+      try {
+        await deleteCustomerFromFirestore(user.uid, target.docId, relatedTxIds);
+        setMobileLedgerOpen(false);
+        showToast('কাস্টমার ও তাঁর হিসাব Firebase থেকে মুছে ফেলা হয়েছে।', 'success');
+      } catch (err) {
+        handleBackendError(err, 'Firebase থেকে কাস্টমার মুছতে সমস্যা হয়েছে।');
+      }
+      return;
+    }
+
+    const updatedCustomers = localCustomers.filter((c) => c.customerId !== customerId);
+    const updatedTx = localTransactions.filter((t) => t.customerId !== customerId);
+    setLocalCustomers(updatedCustomers);
+    setLocalTransactions(updatedTx);
     saveLocalCustomers(updatedCustomers);
     saveLocalTransactions(updatedTx);
     setMobileLedgerOpen(false);
     setSelectedCustomerId(updatedCustomers[0]?.customerId || null);
-
-    if (settings.webAppUrl) {
-      try {
-        await postToGoogleSheet(settings.webAppUrl, {
-          action: 'deleteCustomer',
-          customerId,
-        });
-        showToast('কাস্টমার ও তাঁর হিসাব Google Sheets থেকে মুছে ফেলা হয়েছে।', 'success');
-      } catch {
-        showToast('কাস্টমার লোকাল স্টোরেজ থেকে মুছে ফেলা হয়েছে।', 'info');
-      }
-    } else {
-      showToast('কাস্টমার মুছে ফেলা হয়েছে।', 'success');
-    }
-  };
-
-  const handleSaveWebAppUrl = async (url: string): Promise<boolean> => {
-    if (!url) {
-      const next = { webAppUrl: '', lastSyncedAt: '' };
-      setSettings(next);
-      saveSettings(next);
-      showToast('Google Sheets সংযোগ বিচ্ছিন্ন করে লোকাল মোড চালু করা হয়েছে।', 'info');
-      return true;
-    }
-
-    setIsSyncing(true);
-    try {
-      const data = await fetchFromGoogleSheet(url);
-      const nowStr = new Date().toLocaleTimeString('bn-BD', {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      const next = { webAppUrl: url, lastSyncedAt: nowStr };
-      setSettings(next);
-      saveSettings(next);
-
-      if (data.customers.length > 0 || data.transactions.length > 0) {
-        setCustomers(data.customers);
-        setTransactions(data.transactions);
-        saveLocalCustomers(data.customers);
-        saveLocalTransactions(data.transactions);
-        setSelectedCustomerId(data.customers[0]?.customerId || null);
-      }
-      showToast('Google Sheets সফলভাবে সংযুক্ত হয়েছে!', 'success');
-      return true;
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Web App URL-এর সাথে সংযোগ করা যায়নি।',
-        'error'
-      );
-      return false;
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
-  const handlePullFromSheet = async () => {
-    if (!settings.webAppUrl) return;
-    setIsSyncing(true);
-    try {
-      const data = await fetchFromGoogleSheet(settings.webAppUrl);
-      setCustomers(data.customers);
-      setTransactions(data.transactions);
-      saveLocalCustomers(data.customers);
-      saveLocalTransactions(data.transactions);
-      const nowStr = new Date().toLocaleTimeString('bn-BD', {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      const next = { ...settings, lastSyncedAt: nowStr };
-      setSettings(next);
-      saveSettings(next);
-      showToast('Google Sheets থেকে সর্বশেষ হিসাব আনা হয়েছে।', 'success');
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Google Sheets থেকে ডেটা আনতে ব্যর্থ হয়েছে।',
-        'error'
-      );
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
-  const handlePushLocalToSheet = async () => {
-    if (!settings.webAppUrl) return;
-    setIsSyncing(true);
-    try {
-      await postToGoogleSheet(settings.webAppUrl, {
-        action: 'syncAll',
-        customers,
-        transactions,
-      });
-      const nowStr = new Date().toLocaleTimeString('bn-BD', {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      const next = { ...settings, lastSyncedAt: nowStr };
-      setSettings(next);
-      saveSettings(next);
-      showToast('লোকাল ডেটা সফলভাবে Google Sheets-এ পাঠানো হয়েছে।', 'success');
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Google Sheets-এ ডেটা পাঠাতে সমস্যা হয়েছে।',
-        'error'
-      );
-    } finally {
-      setIsSyncing(false);
-    }
+    showToast('কাস্টমার মুছে ফেলা হয়েছে।', 'success');
   };
 
   const handleResetDemoData = () => {
     const seeded = resetDemoLocalData();
-    setCustomers(seeded.customers);
-    setTransactions(seeded.transactions);
+    setLocalCustomers(seeded.customers);
+    setLocalTransactions(seeded.transactions);
     setSelectedCustomerId(seeded.customers[0]?.customerId || null);
     showToast('নমুনা ডেটা লোড করা হয়েছে।', 'success');
   };
 
   const handleClearAllData = () => {
     clearAllLocalData();
-    setCustomers([]);
-    setTransactions([]);
+    setLocalCustomers([]);
+    setLocalTransactions([]);
     setSelectedCustomerId(null);
     showToast('সব লোকাল ডেটা মুছে ফেলা হয়েছে।', 'info');
   };
@@ -572,7 +615,7 @@ export default function App() {
                   : 'hover:text-zinc-900'
               }`}
             >
-              সেটিংস ও শিট
+              Firebase সেটিংস
             </button>
           </nav>
 
@@ -603,7 +646,7 @@ export default function App() {
                   : 'bg-emerald-50 border-emerald-200 text-emerald-900'
             }`}
           >
-            <span>{toast.text}</span>
+            <span className="break-all">{toast.text}</span>
             <button
               type="button"
               onClick={() => setToast(null)}
@@ -614,36 +657,43 @@ export default function App() {
           </div>
         )}
 
-        {/* Sync & Mode Info Bar (Unboxed metadata + optional real sync button) */}
+        {/* Sync & Firebase Connection Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-zinc-600">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>চা ও দোকানের বাকি-জমার হিসাব</span>
             <span aria-hidden="true">·</span>
-            <span className={settings.webAppUrl ? 'text-emerald-700 font-medium' : 'text-zinc-600'}>
-              {settings.webAppUrl
-                ? 'Google Sheets সংযুক্ত'
-                : 'লোকাল স্টোরেজে সংরক্ষিত (অফলাইন/টেস্ট মোড)'}
+            <span className={isCloudActive ? 'text-emerald-700 font-medium' : 'text-zinc-600'}>
+              {isCloudActive
+                ? `Firebase সংযুক্ত (${user?.email})`
+                : 'লোকাল স্টোরেজ মোড (অফলাইন/লগইন ছাড়া)'}
             </span>
           </div>
 
           <div className="flex items-center gap-3">
-            {settings.webAppUrl ? (
-              <button
-                type="button"
-                disabled={isSyncing}
-                onClick={handlePullFromSheet}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-800 hover:underline disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>{isSyncing ? 'সিঙ্ক হচ্ছে...' : 'সিঙ্ক করুন'}</span>
-              </button>
+            {isCloudActive ? (
+              localCustomers.length > 0 &&
+              cloudCustomers.length === 0 && (
+                <button
+                  type="button"
+                  disabled={isSyncing}
+                  onClick={handleSyncLocalToFirebase}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 hover:underline disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>
+                    {isSyncing ? 'আপলোড হচ্ছে...' : 'লোকাল ডেটা Firebase-এ আনুন'}
+                  </span>
+                </button>
+              )
             ) : (
               <button
                 type="button"
-                onClick={() => setActiveTab('settings')}
-                className="text-xs font-medium text-teal-800 hover:underline whitespace-nowrap shrink-0"
+                disabled={isLoggingIn}
+                onClick={handleGoogleLogin}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 hover:underline disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                Google Sheets যুক্ত করুন
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{isLoggingIn ? 'লগইন হচ্ছে...' : 'Google দিয়ে Firebase সংযুক্ত করুন'}</span>
               </button>
             )}
           </div>
@@ -652,7 +702,6 @@ export default function App() {
         {/* Tab Views */}
         {activeTab === 'dashboard' && (
           <div className="space-y-5">
-            {/* On mobile, hide SummaryStrip when viewing individual customer ledger for cleaner focus */}
             <div className={mobileLedgerOpen ? 'hidden lg:block' : 'block'}>
               <SummaryStrip
                 totalNetDue={storeTotals.totalNetDue}
@@ -670,7 +719,6 @@ export default function App() {
                   mobileLedgerOpen ? 'hidden lg:block' : 'block'
                 }`}
               >
-                {/* Search & Add Customer Controls */}
                 <div className="flex flex-col sm:flex-row gap-2.5">
                   <div className="flex items-center gap-2 flex-1">
                     <div className="relative flex-1">
@@ -717,7 +765,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Filter Segmented Control */}
                 <div className="flex items-center justify-between gap-3">
                   <div className="inline-grid grid-cols-3 gap-1 p-1 bg-zinc-100 rounded-xl">
                     <button
@@ -762,17 +809,34 @@ export default function App() {
                     <div className="p-8 text-center">
                       <p className="text-sm font-medium text-zinc-700">
                         {customers.length === 0
-                          ? 'এখনো কোনো কাস্টমার যুক্ত করা হয়নি।'
+                          ? isCloudActive
+                            ? 'আপনার Firebase খাতায় এখনো কোনো কাস্টমার নেই।'
+                            : 'এখনো কোনো কাস্টমার যুক্ত করা হয়নি।'
                           : 'আপনার খোঁজা অনুযায়ী কোনো কাস্টমার পাওয়া যায়নি।'}
                       </p>
-                      <button
-                        type="button"
-                        onClick={openNewCustomerModal}
-                        className="mt-3 min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 text-white text-sm font-semibold inline-flex items-center gap-1.5"
-                      >
-                        <UserPlus className="w-4 h-4" />
-                        <span>প্রথম কাস্টমার যুক্ত করুন</span>
-                      </button>
+                      <div className="mt-3 flex flex-wrap items-center justify-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={openNewCustomerModal}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 text-white text-sm font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <UserPlus className="w-4 h-4" />
+                          <span>নতুন কাস্টমার যুক্ত করুন</span>
+                        </button>
+                        {isCloudActive &&
+                          customers.length === 0 &&
+                          localCustomers.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={isSyncing}
+                              onClick={handleSyncLocalToFirebase}
+                              className="min-h-[44px] px-4 py-2 rounded-xl border border-teal-700 bg-teal-50 text-teal-900 text-sm font-semibold inline-flex items-center gap-1.5"
+                            >
+                              <CloudUpload className="w-4 h-4" />
+                              <span>লোকাল ডেটা আপলোড করুন</span>
+                            </button>
+                          )}
+                      </div>
                     </div>
                   ) : (
                     <ul className="divide-y divide-zinc-100">
@@ -780,7 +844,7 @@ export default function App() {
                         const isSelected = c.customerId === selectedCustomerId;
                         return (
                           <li
-                            key={c.customerId}
+                            key={c.docId || c.customerId}
                             className={`transition-colors ${
                               isSelected ? 'bg-teal-50/60' : 'hover:bg-zinc-50'
                             }`}
@@ -861,6 +925,7 @@ export default function App() {
                                   aria-label={`${c.name}-এর তথ্য এডিট করুন`}
                                   onClick={() =>
                                     openEditCustomerModal({
+                                      docId: c.docId,
                                       customerId: c.customerId,
                                       name: c.name,
                                       phone: c.phone,
@@ -882,7 +947,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Right Column (Desktop sticky / Mobile full ledger view) */}
+              {/* Right Column */}
               <div
                 className={`lg:col-span-5 lg:sticky lg:top-20 ${
                   mobileLedgerOpen ? 'block' : 'hidden lg:block'
@@ -927,13 +992,15 @@ export default function App() {
         )}
 
         {activeTab === 'settings' && (
-          <SettingsSheetsView
-            webAppUrl={settings.webAppUrl}
-            lastSyncedAt={settings.lastSyncedAt}
+          <SettingsFirebaseView
+            user={user}
+            isLoggingIn={isLoggingIn}
             isSyncing={isSyncing}
-            onSaveWebAppUrl={handleSaveWebAppUrl}
-            onPullFromSheet={handlePullFromSheet}
-            onPushLocalToSheet={handlePushLocalToSheet}
+            localCustomerCount={localCustomers.length}
+            localTransactionCount={localTransactions.length}
+            onGoogleLogin={handleGoogleLogin}
+            onLogout={handleLogout}
+            onSyncLocalToFirebase={handleSyncLocalToFirebase}
             onResetDemoData={handleResetDemoData}
             onClearAllData={handleClearAllData}
           />

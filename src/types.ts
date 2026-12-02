@@ -1,6 +1,7 @@
 export type TransactionType = 'DUE' | 'PAID';
 
 export interface Customer {
+  docId?: string;
   customerId: string;
   name: string;
   phone: string;
@@ -9,12 +10,14 @@ export interface Customer {
 
 export interface Transaction {
   entryId: string;
+  customerDocId?: string;
   customerId: string;
   customerName: string;
   type: TransactionType;
   amount: number;
   note: string;
   date: string; // Optional; empty string "" when not provided by shopkeeper
+  createdAtMs?: number;
 }
 
 export interface CustomerSummary extends Customer {
@@ -23,11 +26,6 @@ export interface CustomerSummary extends Customer {
   netBalance: number; // totalDue - totalPaid (positive = customer owes store)
   transactionCount: number;
   lastActivityDate: string;
-}
-
-export interface StoreSettings {
-  webAppUrl: string;
-  lastSyncedAt: string;
 }
 
 export type ActiveTab = 'dashboard' | 'transactions' | 'new-customer' | 'settings';

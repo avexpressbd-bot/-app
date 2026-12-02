@@ -1,0 +1,146 @@
+{
+  "entities": {
+    "Customer": {
+      "title": "Customer",
+      "description": "A store customer record owned by a shopkeeper in Molla Varieties Store.",
+      "type": "object",
+      "properties": {
+        "docId": {
+          "type": "string",
+          "description": "Safe ASCII Firestore document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shopkeeper who owns this customer.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "customerId": {
+          "type": "string",
+          "description": "Shopkeeper-defined custom customer ID (supports Bengali & mobile, e.g. রহিম-01711000000).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Customer mobile number (optional).",
+          "minLength": 0,
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the customer was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the customer was last updated."
+        }
+      },
+      "required": ["docId", "ownerUid", "customerId", "name", "phone", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "A DUE or PAID ledger entry belonging to a customer.",
+      "type": "object",
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "description": "Safe ASCII Firestore document identifier for the transaction.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shopkeeper who owns this transaction.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "customerDocId": {
+          "type": "string",
+          "description": "Reference to the parent Customer document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "description": "Custom customer ID string.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Denormalized customer name for display.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": ["DUE", "PAID"],
+          "description": "Ledger entry type: DUE (বাকি নিলো) or PAID (টাকা দিলো)."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Transaction amount in Taka (must be > 0)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Item or payment description.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "date": {
+          "type": "string",
+          "description": "Optional transaction date string (empty string if omitted).",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the transaction was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the transaction was last updated."
+        }
+      },
+      "required": [
+        "entryId",
+        "ownerUid",
+        "customerDocId",
+        "customerId",
+        "customerName",
+        "type",
+        "amount",
+        "note",
+        "date",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/shops/{shopUid}/customers/{docId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer records isolated per authenticated shopkeeper UID."
+    },
+    "/shops/{shopUid}/transactions/{entryId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Due and Paid ledger transactions isolated per authenticated shopkeeper UID."
+    }
+  }
+}

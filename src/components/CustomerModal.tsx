@@ -99,6 +99,7 @@ export function CustomerModal({
     try {
       if (editingCustomer && onUpdateCustomer) {
         await onUpdateCustomer(editingCustomer.customerId, {
+          docId: editingCustomer.docId,
           customerId: trimmedId,
           name: trimmedName,
           phone: trimmedPhone,
